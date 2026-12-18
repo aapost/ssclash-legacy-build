@@ -1,0 +1,167 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Opt-in IPv6 Fake-IP TPROXY, separate from SSClash IPv4.
+# Only selected LAN traffic to the explicitly configured ULA prefix.
+set -u
+CONFIG=/opt/clash/config.yaml
+SETTINGS=/opt/clash/settings
+ENABLE=/opt/clash/.legacy-v03-ipv6
+STATE=/tmp/clash/legacy-v03-v6-owned
+LOCK=/tmp/clash/legacy-v03-v6.lock
+TABLE=166
+PREF=1066
+MARK=0x66
+NFT_TABLE=ssclash_v6
+RANGE=fd42:5353:636c::/64
+RANGE_CONFIG=fd42:5353:636c::1/64
+
+say() { printf '%s\n' "$*"; logger -t ssclash-v6 "$*" 2>/dev/null || :; }
+fail() { say "ERROR: $*"; return 1; }
+topval() {
+    awk -v key="$1" '$0 ~ "^" key ":[[:space:]]*" {sub("^[^:]*:[[:space:]]*","");sub(/[[:space:]]+#.*/,"");gsub(/^[[:space:]\042\047]+|[[:space:]\042\047]+$/,"");print;exit}' "$CONFIG"
+}
+dnsval() {
+    awk -v key="$1" '
+    /^dns:[[:space:]]*(#.*)?$/ {dns=1; next}
+    /^[^[:space:]#]/ {dns=0}
+    dns && /^[[:space:]]+[^[:space:]#]/ {
+        line=$0; sub(/^[[:space:]]+/,"",line); ind=length($0)-length(line)
+        if (!level || ind<level) level=ind
+        if(ind==level && line ~ "^" key ":[[:space:]]*"){
+            sub("^[^:]*:[[:space:]]*","",line); sub(/[[:space:]]+#.*/,"",line)
+            gsub(/^[[:space:]\042\047]+|[[:space:]\042\047]+$/,"",line);print line;exit
+        }
+    }' "$CONFIG"
+}
+read_lan() {
+    [ -r "$ENABLE" ] || return 1
+    LAN=$(cat "$ENABLE")
+    case "$LAN" in ''|*[!a-zA-Z0-9_.-]*) return 1;; esac
+    [ "${#LAN}" -le 15 ] || return 1
+    [ "$LAN" != lo ] && [ "$LAN" != clash-tun ] || return 1
+    [ -d "/sys/class/net/$LAN" ] || return 1
+    [ -d "/sys/class/net/$LAN/bridge" ] || return 1
+    # Never attach the experiment to a WAN device with a default route.
+    if { ip -4 route show default; ip -6 route show default; } 2>/dev/null |
+        awk -v d="$LAN" '{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==d) found=1} END{exit !found}'; then
+        return 1
+    fi
+}
+check_listener() {
+    # Conservative block YAML parser for the documented named IPv6 listener.
+    awk '
+    function clean(s) {sub(/[[:space:]]+#.*/,"",s);gsub(/^[[:space:]\042\047]+|[[:space:]\042\047]+$/,"",s);return s}
+    function flush() {if (name=="ssclash-ipv6" && typ=="tproxy" && addr=="::1" && port=="7895" && udp=="true") ok=1;name=typ=addr=port=udp=""}
+    /^listeners:[[:space:]]*(#.*)?$/ {active=1;next}
+    active && /^[^[:space:]#-]/ {flush();active=0}
+    active {
+        line=$0; sub(/^[[:space:]]*/,"",line)
+        if(line ~ /^-[[:space:]]*/) {flush();sub(/^-[[:space:]]*/,"",line)}
+        p=index(line,":");if(!p)next
+        k=substr(line,1,p-1);v=clean(substr(line,p+1))
+        if(k=="name")name=v;else if(k=="type")typ=v;else if(k=="listen")addr=v;else if(k=="port")port=v;else if(k=="udp")udp=v
+    }
+    END {flush();exit !ok}' "$CONFIG"
+}
+check_config() {
+    [ -r "$CONFIG" ] && [ -r "$SETTINGS" ] || { fail "missing configuration"; return 1; }
+    grep -qx 'INTERFACE_MODE=explicit' "$SETTINGS" || { fail "only explicit LAN mode is supported"; return 1; }
+    grep -Eq '^PROXY_MODE=(mixed|tproxy)$' "$SETTINGS" || { fail "only mixed/tproxy modes are supported"; return 1; }
+    [ "$(topval ipv6)" = true ] && [ "$(dnsval ipv6)" = true ] &&
+    [ "$(dnsval enable)" = true ] && [ "$(dnsval enhanced-mode)" = fake-ip ] &&
+    [ "$(dnsval fake-ip-range6)" = "$RANGE_CONFIG" ] &&
+    [ "$(topval tproxy-port)" = 7894 ] && [ "$(topval routing-mark)" = 2 ] && check_listener || {
+        fail "require ipv6:true, dns.ipv6:true, dns.enable:true, fake-ip mode, fake-ip-range6:$RANGE_CONFIG, tproxy-port:7894, routing-mark:2, named ssclash-ipv6 TPROXY listener ::1:7895 udp:true"; return 1
+    }
+}
+owned_cleanup() {
+    [ -f "$STATE" ] || return 0
+    # Delete only the table/rule/route created by this helper.
+    if nft list table ip6 "$NFT_TABLE" >/dev/null 2>&1; then
+        nft delete table ip6 "$NFT_TABLE" || return 1
+    fi
+    if ip -6 rule show | grep -Eq "^$PREF:.*fwmark 0x66(/0xffffffff)? .*lookup $TABLE([[:space:]]|$)"; then
+        ip -6 rule del pref "$PREF" fwmark "$MARK/0xffffffff" table "$TABLE" || return 1
+    fi
+    if ip -6 route show table "$TABLE" 2>/dev/null | grep -Eq '^local (::/0|default) dev lo([[:space:]]|$)'; then
+        ip -6 route del local ::/0 dev lo table "$TABLE" || return 1
+    fi
+    rm -f "$STATE"
+}
+lock() {
+    mkdir -p /tmp/clash || return 1
+    mkdir "$LOCK" 2>/dev/null || { fail "IPv6 operation already running"; return 1; }
+    trap 'rmdir "$LOCK" 2>/dev/null || :' 0
+    trap 'exit 1' HUP INT TERM
+}
+start_v6() {
+    [ -f "$ENABLE" ] || return 0
+    command -v nft >/dev/null && command -v ip >/dev/null || { fail "nft/ip unavailable"; return 1; }
+    read_lan || { fail "invalid LAN bridge (must not be WAN)"; return 1; }
+    check_config || return 1
+    lock || return 1
+    owned_cleanup || { fail "cannot clean previous owned state"; return 1; }
+    # Refuse to overwrite any foreign resources; no global flush.
+    if nft list table ip6 "$NFT_TABLE" >/dev/null 2>&1 ||
+       ip -6 rule show | grep -Eq "^$PREF:|lookup $TABLE([[:space:]]|$)|fwmark 0x66(/|[[:space:]])" ||
+       [ -n "$(ip -6 route show table "$TABLE" 2>/dev/null)" ]; then
+        fail "IPv6 table/mark/priority already in use"; return 1
+    fi
+
+    batch=$(mktemp /tmp/clash/legacy-v03-nft.XXXXXX) || return 1
+    cat > "$batch" <<NFT
+table ip6 $NFT_TABLE {
+    chain prerouting {
+        type filter hook prerouting priority -149; policy accept;
+        iifname "$LAN" ip6 daddr $RANGE meta mark 0 meta l4proto tcp tproxy to [::1]:7895 meta mark set $MARK counter accept
+        iifname "$LAN" ip6 daddr $RANGE meta mark 0 meta l4proto udp tproxy to [::1]:7895 meta mark set $MARK counter accept
+    }
+    chain forward_guard {
+        type filter hook forward priority -1; policy accept;
+        iifname "$LAN" ip6 daddr $RANGE counter drop
+    }
+}
+NFT
+    # Validate the entire transaction before installing routes.
+    if ! nft -c -f "$batch"; then
+        rm -f "$batch"; fail "kernel/nft IPv6 TPROXY validation failed"; return 1
+    fi
+    if ! touch "$STATE"; then rm -f "$batch"; return 1; fi
+    if ! ip -6 route add local ::/0 dev lo table "$TABLE" ||
+       ! ip -6 rule add pref "$PREF" fwmark "$MARK/0xffffffff" table "$TABLE" ||
+       ! nft -f "$batch"; then
+        rm -f "$batch"; owned_cleanup || :
+        fail "IPv6 setup failed; attempted rollback"; return 1
+    fi
+    rm -f "$batch"
+    say "IPv6 Fake-IP active for $LAN; TCP+UDP TPROXY; real IPv6 not intercepted"
+}
+status_v6() {
+    if [ -f "$ENABLE" ]; then printf 'configured: '; cat "$ENABLE"; else echo "configured: no"; fi
+    [ ! -f "$STATE" ] || echo "owned state: yes"
+    nft list table ip6 "$NFT_TABLE" 2>/dev/null || echo "nft table: absent"
+    ip -6 rule show | grep -E "^$PREF:" || :
+    ip -6 route show table "$TABLE" 2>/dev/null || :
+    # TCP/UDP IPv6 socket counters (7895 decimal = 1ED7 hex).
+    for proto in tcp6 udp6; do
+        if [ -r "/proc/net/$proto" ]; then
+            awk -v p="$proto" 'NR>1 && $2 ~ /:1ED7$/ {n++} END{print p " port 7895 sockets: " n+0}' "/proc/net/$proto"
+        fi
+    done
+}
+case "${1:-}" in
+    configure)
+        [ "$#" -eq 2 ] || { fail "usage: ssclash-v6 configure br-lan"; exit 2; }
+        case "$2" in ''|*[!a-zA-Z0-9_.-]*) exit 2;; esac
+        [ "${#2}" -le 15 ] && [ -d "/sys/class/net/$2/bridge" ] || { fail "not a LAN bridge"; exit 1; }
+        # Configure only; activation occurs on next SSClash start.
+        umask 077
+        printf '%s\n' "$2" > "$ENABLE" || exit 1
+        say "Configured $2; use a full SSClash restart after applying matching YAML"
+        ;;
+    start) start_v6 ;;
+    stop) lock && owned_cleanup ;;
+    disable) lock && owned_cleanup && rm -f "$ENABLE" ;;
+    status) status_v6 ;;
+    *) echo "Usage: ssclash-v6 {configure <LAN-bridge>|start|stop|disable|status}"; exit 2 ;;
+esac

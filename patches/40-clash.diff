@@ -1,0 +1,84 @@
+--- a/etc/hotplug.d/iface/40-clash
++++ b/etc/hotplug.d/iface/40-clash
+@@ -12,29 +12,32 @@
+ #   ACTION=ifup INTERFACE=wan DEVICE=ppp0 sh /etc/hotplug.d/iface/40-clash
+ #   logread | grep clash-hotplug
+ 
+-# Only act on interface up events
+-[ "$ACTION" = "ifup" ] || exit 0
+-
+-# Check that Clash is running
+-pgrep -f '/opt/clash/bin/clash -d' > /dev/null 2>&1 || exit 0
+-
+-# Check for a default route — the reliable sign that internet is available.
+-# We intentionally do not filter by interface name: INTERFACE is a UCI logical
+-# name (wan) and DEVICE is physical (ppp0, eth1), and either can vary across
+-# setups. A working default route means connectivity is confirmed.
+-ip route show default | grep -q 'default via' || exit 0
+-
+-# ---------------------------------------------------------------------------
+-# Logging helpers
+-# ---------------------------------------------------------------------------
++# Only an actual change in the IPv4 default route may trigger expensive
++# HTTP provider refresh; WAN6 events alone must not trigger it.
++[ "${ACTION:-}" = ifup ] || exit 0
++[ -n "${DEVICE:-}" ] || exit 0
++pgrep -f '/opt/clash/bin/clash -d' >/dev/null 2>&1 || exit 0
++routes=$(ip -4 route show default 2>/dev/null | sort)
++printf '%s\n' "$routes" | awk -v d="$DEVICE" '{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==d) found=1} END{exit !found}' || exit 0
++state=/tmp/clash/legacy-v03-route4
++lock=/tmp/clash/legacy-v03-wan.lock
++mkdir -p /tmp/clash || exit 0
++mkdir "$lock" 2>/dev/null || exit 0
++trap 'rmdir "$lock" 2>/dev/null || :' 0
++trap 'exit 1' HUP INT TERM
++signature=$(printf '%s\n' "$routes" | md5sum | awk '{print $1}')
++[ "$signature" != "$(cat "$state" 2>/dev/null)" ] || exit 0
++
+ msg()  { logger -p daemon.info -t clash-hotplug "$*"; }
+ warn() { logger -p daemon.warn -t clash-hotplug "$*"; }
+-
+-msg "WAN up (iface=$INTERFACE dev=$DEVICE), scheduling provider update"
+-
+-# Wait for the connection to stabilise and DNS to become available.
+-# PPPoE and similar links may take a few seconds after route appearance.
+-sleep 10
++msg "IPv4 default route changed; provider refresh scheduled"
++sleep 3
++pgrep -f '/opt/clash/bin/clash -d' >/dev/null 2>&1 || exit 0
++routes=$(ip -4 route show default 2>/dev/null | sort)
++[ -n "$routes" ] || exit 0
++signature=$(printf '%s\n' "$routes" | md5sum | awk '{print $1}')
++[ "$signature" != "$(cat "$state" 2>/dev/null)" ] || exit 0
++printf '%s\n' "$signature" > "$state"
+ 
+ # ---------------------------------------------------------------------------
+ # Configuration — read from clash config file, no hardcoded values
+@@ -90,11 +93,11 @@
+ api_put() {
+     local path="$1"
+     if [ -n "$secret" ]; then
+-        curl -sf -X PUT \
++        curl -q --noproxy '*' --connect-timeout 2 --max-time 8 -sf -X PUT \
+             -H "Authorization: Bearer ${secret}" \
+             "${API}${path}" > /dev/null 2>&1
+     else
+-        curl -sf -X PUT \
++        curl -q --noproxy '*' --connect-timeout 2 --max-time 8 -sf -X PUT \
+             "${API}${path}" > /dev/null 2>&1
+     fi
+ }
+@@ -107,11 +110,11 @@
+ api_get() {
+     local path="$1"
+     if [ -n "$secret" ]; then
+-        curl -sf \
++        curl -q --noproxy '*' --connect-timeout 2 --max-time 8 -sf \
+             -H "Authorization: Bearer ${secret}" \
+             "${API}${path}" 2>/dev/null
+     else
+-        curl -sf \
++        curl -q --noproxy '*' --connect-timeout 2 --max-time 8 -sf \
+             "${API}${path}" 2>/dev/null
+     fi
+ }

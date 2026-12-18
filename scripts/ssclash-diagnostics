@@ -19,7 +19,7 @@ printf 'Mihomo running: '
 if /etc/init.d/clash status >/dev/null 2>&1; then echo yes; else echo no; fi
 section "CONFIG FLAGS (no secrets)"
 if [ -r /opt/clash/settings ]; then
-    awk -F= '$1 ~ /^(MODE|PROXY_MODE|TUN_STACK|AUTO_DETECT_WAN|AUTO_DETECT_LAN|BLOCK_QUIC|USE_TMPFS_RULES)$/ && $2 ~ /^[[:alnum:]_-]+$/ {print $1 "=" $2}' /opt/clash/settings
+    awk -F= '$1 ~ /^(INTERFACE_MODE|PROXY_MODE|TUN_STACK|AUTO_DETECT_WAN|AUTO_DETECT_LAN|BLOCK_QUIC|USE_TMPFS_RULES)$/ && $2 ~ /^[[:alnum:]_-]+$/ {print $1 "=" $2}' /opt/clash/settings
 fi
 if [ -r /opt/clash/config.yaml ]; then
     awk '
@@ -52,29 +52,59 @@ section "NFTABLES (counts only)"
 if command -v nft >/dev/null 2>&1 && nft list table inet clash >/dev/null 2>&1; then
     nft list table inet clash 2>/dev/null | awk '
     /type ipv4_addr/ {a4++} /type ipv6_addr/ {a6++}
-    /tproxy ip to/ {t4++} /tproxy ip6 to/ {t6++}
-    END {printf "IPv4 sets: %d\nIPv6 sets: %d\nIPv4 TPROXY rules: %d\nIPv6 TPROXY rules: %d\n",a4,a6,t4,t6}'
+    /tproxy ip to/ {t4++} /tproxy ip6 to/ {t6++} /meta nfproto ipv6 return/ {v6return++}
+    END {printf "IPv4 sets: %d\nIPv6 sets: %d\nIPv4 TPROXY rules: %d\nIPv6 TPROXY rules: %d\nIPv6 early returns: %d\n",a4,a6,t4,t6,v6return}'
 else
     echo "inet clash table not found / not accessible"
 fi
+section "IPV6 EXPERIMENT"
+if [ -x /usr/sbin/ssclash-v6 ]; then /usr/sbin/ssclash-v6 status; fi
+section "CONTROLLER (local HTTP only)"
+for endpoint in version ui/; do
+    printf '%s: ' "$endpoint"
+    curl -q -4 --noproxy '*' -s --connect-timeout 2 --max-time 5 -o /dev/null -w 'http=%{http_code}\n' "http://127.0.0.1:9090/$endpoint"
+done
 section "DNS A / AAAA ($domain)"
-if command -v timeout >/dev/null 2>&1 && command -v nslookup >/dev/null 2>&1; then
+# Portable bounded leaf command for builds without coreutils-timeout.
+bounded_probe() {
+    local seconds="$1"; shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$seconds" "$@"; return $?
+    fi
+    local output pid ticks=0
+    output=$(mktemp) || return 1
+    "$@" >"$output" 2>&1 &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$ticks" -ge "$seconds" ]; then
+            kill -TERM "$pid" 2>/dev/null
+            sleep 1
+            kill -KILL "$pid" 2>/dev/null
+            wait "$pid" 2>/dev/null
+            cat "$output"; rm -f "$output"; return 124
+        fi
+        sleep 1; ticks=$((ticks+1))
+    done
+    wait "$pid"; local rc=$?
+    cat "$output"; rm -f "$output"; return "$rc"
+}
+if command -v nslookup >/dev/null 2>&1; then
     for qtype in A AAAA; do
         t0="$(date +%s)"
         # Only counts and status; no address or resolver details.
-        out="$(timeout 8 nslookup "-type=$qtype" "$domain" 2>&1)"; rc=$?
+        out="$(bounded_probe 8 nslookup "-type=$qtype" "$domain" 127.0.0.1 2>&1)"; rc=$?
         elapsed="$(($(date +%s)-t0))"
         count="$(printf '%s\n' "$out" | awk '/^Name:/ {answer=1} answer && /^Address/ {n++} END {print n+0}')"
         printf '%s: exit=%s elapsed=%ss answer-lines=%s\n' "$qtype" "$rc" "$elapsed" "$count"
     done
 else
-    echo "DNS probe skipped: timeout/nslookup not available"
+    echo "DNS probe skipped: nslookup not available"
 fi
 section "CONNECTIVITY ($domain; router-originated)"
 if command -v curl >/dev/null 2>&1; then
     for family in 4 6; do
         printf 'IPv%s: ' "$family"
-        curl "-$family" --noproxy '*' -s -o /dev/null --connect-timeout 4 --max-time 8 \
+        curl -q "-$family" -I --noproxy '*' -s -o /dev/null --connect-timeout 4 --max-time 8 \
             -w 'http=%{http_code} dns=%{time_namelookup}s connect=%{time_connect}s total=%{time_total}s' \
             "https://$domain/"
         rc=$?

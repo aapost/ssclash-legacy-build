@@ -1,0 +1,69 @@
+--- a/opt/clash/bin/clash-rules
++++ b/opt/clash/bin/clash-rules
+@@ -617,13 +617,7 @@
+ 
+         local current_time=$(date +%s)
+         if [ $((current_time - lock_start)) -gt $lock_timeout ]; then
+-            msg "WARNING: Subscription lock timed out after ${lock_timeout}s, assuming stale lock"
+-            # Attempt to remove the stale lock so future invocations are not blocked.
+-            if rmdir "$SUBSCRIPTION_LOCK_FILE" 2>/dev/null; then
+-                msg "Stale subscription lock removed successfully"
+-            else
+-                msg "WARNING: Could not remove stale lock at $SUBSCRIPTION_LOCK_FILE — manual cleanup may be required"
+-            fi
++            msg "WARNING: Subscription cache lock busy; retry on next scheduled update"
+             return 1
+         fi
+ 
+@@ -2127,6 +2121,14 @@
+     nft add chain inet clash proxy '{ type filter hook prerouting priority -100; policy accept; }'
+     nft add chain inet clash output '{ type route hook output priority mangle; policy accept; }'
+     nft add chain inet clash CLASH_MARK
++    # Keep original IPv4 path strictly IPv4; a separate opt-in helper owns IPv6.
++    for family_chain in mangle proxy output; do
++        if ! nft add rule inet clash "$family_chain" meta nfproto ipv6 return; then
++            nft delete table inet clash 2>/dev/null
++            msg "ERROR: Cannot isolate IPv6"
++            return 1
++        fi
++    done
+ 
+     # Exclude forwarded traffic (DNAT) from TPROXY to prevent conflicts.
+     # This ensures that incoming connections for port forwarding are not hijacked
+@@ -2372,8 +2374,8 @@
+         msg "iptables rules updated successfully."
+     else
+         # If no supported method is found, fall back to the old behavior.
+-        msg "No active rules found or update method not supported. Falling back to full restart."
+-        stop && start
++        msg "No active rules found or update method not supported; leaving service unchanged."
++        return 1
+     fi
+ }
+ 
+@@ -2932,6 +2934,16 @@
+         return 1
+     fi
+ 
++    if ! /usr/sbin/ssclash-v6 start; then
++        msg "ERROR: IPv6 opt-in setup failed; rolling back SSClash rules"
++        stop
++        return 1
++    fi
++
++    # Snapshot IPv4 default route for hotplug deduplication (no IPv6 refresh).
++    mkdir -p /tmp/clash
++    ip -4 route show default 2>/dev/null | sort | md5sum | awk '{print $1}' > /tmp/clash/legacy-v03-route4
++
+     disable_bridge_nf_call
+ 
+     msg "Clash rules script started successfully (proxy mode: $PROXY_MODE, interface mode: $MODE)"
+@@ -2962,6 +2974,8 @@
+ stop() {
+     msg "Stopping Clash rules script"
+ 
++    /usr/sbin/ssclash-v6 stop || warn "IPv6 cleanup incomplete; check ssclash-v6 status"
++    rm -f /tmp/clash/legacy-v03-route4
+     load_all_settings_once
+ 
+     if hash nft 2>/dev/null; then

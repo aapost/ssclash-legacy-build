@@ -15,12 +15,42 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 UPSTREAM_VERSION = "4.7.1-r1"
-VERSION = "4.7.1-r2"
+VERSION = "4.7.1-r4"
 UPSTREAM_SHA256 = "b61c19cd752013208e50107359ad782560b46e554045985e7a2cc3e0182d11f5"
 UPSTREAM_URL = "https://github.com/zerolabnet/SSClash/releases/download/v4.7.1/luci-app-ssclash_4.7.1-r1_all.ipk"
 UPSTREAM_COMMIT = "4ee3075ad2b77b524e27b2444299635cddb30f9b"
 RULES = "www/luci-static/resources/view/ssclash/rulesets.js"
 DIAG = "usr/sbin/ssclash-diagnostics"
+V6 = "usr/sbin/ssclash-v6"
+POSTRM_SHA256 = "3c8e431dcc4b96fee8e0b10099d7bf0ff9146da8954de14bd2093f9865a125dd"
+def patch_postrm(data):
+    if sha256(data) != POSTRM_SHA256:
+        raise ValueError("Unexpected postrm SHA256")
+    anchor = b"#!/bin/sh\n"
+    # Explicit early return only on upgrade; a real remove keeps upstream behavior.
+    guard = b'# Package replacement is not uninstall: retain runtime data.\nif [ "${1:-}" = upgrade ] || [ "${PKG_UPGRADE:-0}" = 1 ] || [ "${PKG_UPGRADE:-}" = true ]; then exit 0; fi\n'
+    out = data.replace(anchor,anchor+guard,1)
+    subprocess.run(["sh","-n"],input=out,check=True)
+    return out
+
+V01_SHA256 = "891e09d9d6b48209e376e6d06f22d02a3869aa9bf4e1562111d1962b897cbf35"
+SHELL_PATCHES = {
+    "opt/clash/bin/clash-rules": "0f33ce64cbae56597404cef4a38aba478947c72249b2eb6cce095395917878bf",
+    "etc/hotplug.d/iface/40-clash": "e739ed5130c12c7c7e80d2da5153c5a769e336cdf48d2720571e8291db60d658",
+}
+def patch_shell(name, original):
+    if sha256(original) != SHELL_PATCHES[name]:
+        raise ValueError(f"Unexpected preimage SHA256: {name}")
+    with tempfile.TemporaryDirectory() as td:
+        src = pathlib.Path(td) / "original"
+        dest = pathlib.Path(td) / "patched"
+        src.write_bytes(original)
+        subprocess.run(["patch", "--batch", "--fuzz=0", "-o", str(dest), str(src),
+                        str(ROOT / "patches" / (pathlib.Path(name).name + ".diff"))], check=True)
+        changed = dest.read_bytes()
+    subprocess.run(["sh", "-n"], input=changed, check=True)
+    return changed
+
 EXPECTED = {"debian-binary", "control.tar.gz", "data.tar.gz"}
 
 
@@ -106,9 +136,9 @@ def patch_rules(original):
     return code.encode("utf-8")
 
 
-def update_metadata(control, old_data, new_data):
+def update_metadata(control, old_data, new_data, input_version=UPSTREAM_VERSION):
     text = member(control, "control").decode("utf-8")
-    expected = {"Package": "luci-app-ssclash", "Version": UPSTREAM_VERSION, "Architecture": "all"}
+    expected = {"Package": "luci-app-ssclash", "Version": input_version, "Architecture": "all"}
     for k, v in expected.items():
         if re.findall(rf"^{k}:\s*(.*)$", text, re.M) != [v]:
             raise ValueError(f"Unexpected {k} in package control")
@@ -128,8 +158,8 @@ def update_metadata(control, old_data, new_data):
     return control
 
 
-def build(source, out_dir, verify=True):
-    if verify and sha256(source.read_bytes()) != UPSTREAM_SHA256:
+def build(source, out_dir, verify=True, from_v01=False):
+    if verify and sha256(source.read_bytes()) != (V01_SHA256 if from_v01 else UPSTREAM_SHA256):
         raise ValueError("Upstream SHA256 mismatch: refusing to build")
     kind, outer, parts = read_ipk(source)
     if parts["debian-binary"].strip() != b"2.0":
@@ -137,25 +167,36 @@ def build(source, out_dir, verify=True):
     old_data = read_tar(parts["data.tar.gz"])
     old_control = read_tar(parts["control.tar.gz"])
     original = member(old_data, RULES)
-    patched = patch_rules(original)
+    patched = original if from_v01 else patch_rules(original)
     data = replace_member(old_data, RULES, patched)
-    if any(path_name(m.name) == DIAG for m,b in data):
-        raise ValueError("Unexpected existing diagnostics file")
+    for name in SHELL_PATCHES:
+        data = replace_member(data, name, patch_shell(name, member(old_data, name)))
+    if from_v01:
+        data = replace_member(data, DIAG, (ROOT / "scripts/ssclash-diagnostics").read_bytes())
+    else:
+        if any(path_name(m.name) == DIAG for m,b in data):
+            raise ValueError("Unexpected existing diagnostics file")
+        prefix = "./" if any(m.name.startswith("./") for m,b in data) else ""
+        m = tarfile.TarInfo(prefix + DIAG)
+        m.mode = 0o755
+        m.uid = m.gid = 0
+        m.uname = m.gname = "root"
+        m.mtime = 0
+        data.append((m, (ROOT / "scripts/ssclash-diagnostics").read_bytes()))
     prefix = "./" if any(m.name.startswith("./") for m,b in data) else ""
-    m = tarfile.TarInfo(prefix + DIAG)
-    m.mode = 0o755
-    m.uid = m.gid = 0
-    m.uname = m.gname = "root"
-    m.mtime = 0
-    data.append((m, (ROOT / "scripts/ssclash-diagnostics").read_bytes()))
-    control = update_metadata(old_control, old_data, data)
+    if any(path_name(m.name) == V6 for m,b in data): raise ValueError("unexpected IPv6 helper")
+    m = tarfile.TarInfo(prefix + V6); m.mode=0o755; m.uid=m.gid=0; m.uname=m.gname="root"; m.mtime=0
+    data.append((m,(ROOT/"scripts/ssclash-v6").read_bytes()))
+    subprocess.run(["sh","-n"],input=member(data,V6),check=True)
+    control = update_metadata(old_control, old_data, data, "4.7.1-r2" if from_v01 else UPSTREAM_VERSION)
+    control = replace_member(control,"postrm",patch_postrm(member(old_control,"postrm")))
     parts["data.tar.gz"] = write_tar(data)
     parts["control.tar.gz"] = write_tar(control)
     out_dir.mkdir(parents=True, exist_ok=True)
     output = (out_dir / f"luci-app-ssclash_{VERSION}_all.ipk").resolve()
     write_ipk(output, kind, outer, parts)
 
-    # Re-read output, verify all original payload files except the intended JS
+    # Re-read output, verify all original payload files except intended patches
     # retain byte content, file modes, ownership and symlink targets.
     _, _, rebuilt = read_ipk(output)
     rebuilt_data = read_tar(rebuilt["data.tar.gz"])
@@ -163,27 +204,36 @@ def build(source, out_dir, verify=True):
     def identity(items, exclude):
         return {path_name(m.name): (b,m.type,m.mode,m.uid,m.gid,m.linkname)
                 for m,b in items if path_name(m.name) not in exclude}
-    if identity(old_data, {RULES}) != identity(rebuilt_data, {RULES,DIAG}):
+    if identity(old_data, {RULES, DIAG,V6, *SHELL_PATCHES}) != identity(rebuilt_data, {RULES, DIAG,V6, *SHELL_PATCHES}):
         raise ValueError("Unexpected payload changes")
-    if identity(old_control, {"control", "md5sums"}) != identity(rebuilt_control, {"control","md5sums"}):
+    if identity(old_control, {"control", "md5sums","postrm"}) != identity(rebuilt_control, {"control","md5sums","postrm"}):
         raise ValueError("Unexpected maintainer script/conffile changes")
+    if member(rebuilt_control,"postrm") != member(control,"postrm"): raise ValueError("postrm verification failed")
+    if member(rebuilt_data,V6) != member(data,V6): raise ValueError("IPv6 helper verification failed")
     if member(rebuilt_data, RULES) != patched:
         raise ValueError("Patch verification failed")
     if member(rebuilt_data, DIAG) != (ROOT / "scripts/ssclash-diagnostics").read_bytes():
         raise ValueError("Diagnostics verification failed")
     subprocess.run(["node", "--check", "-"], input=patched, check=True)
     subprocess.run(["sh", "-n"], input=member(rebuilt_data, DIAG), check=True)
+    for name in SHELL_PATCHES:
+        if member(rebuilt_data, name) != member(data, name):
+            raise ValueError(f"Patch verification failed for {name}")
+        diff = "".join(difflib.unified_diff(member(old_data,name).decode().splitlines(True),
+                   member(data,name).decode().splitlines(True), fromfile="input/"+name, tofile="custom/"+name))
+        (out_dir / (pathlib.Path(name).name + ".diff")).write_text(diff)
     # Keep a source-level diff and verified hash alongside IPK.
+    (out_dir / "postrm.diff").write_text("".join(difflib.unified_diff(member(old_control,"postrm").decode().splitlines(True),member(control,"postrm").decode().splitlines(True),fromfile="input/postrm",tofile="custom/postrm")))
     diff = "".join(difflib.unified_diff(original.decode().splitlines(True),
               patched.decode().splitlines(True), fromfile="upstream/" + RULES, tofile="custom/" + RULES))
     (out_dir / "rulesets.js.diff").write_text(diff)
     (out_dir / "SHA256SUMS").write_text(f"{sha256(output.read_bytes())}  {output.name}\n")
     (out_dir / "build-info.json").write_text(json.dumps({
-        "project": "ssclash-legacy-build", "project_version": "v0.1",
+        "project": "ssclash-legacy-build", "project_version": "v0.3",
         "upstream_url": UPSTREAM_URL, "upstream_commit": UPSTREAM_COMMIT,
-        "upstream_ipk_sha256": sha256(source.read_bytes()), "upstream_hash_verified": verify,
+        "original_upstream_ipk_sha256": UPSTREAM_SHA256, "input_ipk_sha256": sha256(source.read_bytes()), "input_version": "4.7.1-r2" if from_v01 else UPSTREAM_VERSION, "input_hash_verified": verify,
         "version": VERSION, "architecture": "all", "package_sha256": sha256(output.read_bytes()),
-        "changes": [RULES, DIAG, "control: Version, Installed-Size, md5sums if present"]
+        "changes": [RULES, DIAG,V6, *SHELL_PATCHES,"postrm: guard upgrade", "control: Version, Installed-Size, md5sums if present"]
     }, indent=2) + "\n")
     print(output)
     return output
@@ -193,5 +243,6 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("upstream", type=pathlib.Path)
     ap.add_argument("--out", type=pathlib.Path, default=ROOT / "dist")
+    ap.add_argument("--from-v01", action="store_true", help="Use exact previously audited r2 IPK")
     args = ap.parse_args()
-    build(args.upstream.resolve(), args.out.resolve())
+    build(args.upstream.resolve(), args.out.resolve(), from_v01=args.from_v01)
