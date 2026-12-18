@@ -20,7 +20,7 @@ def export(checkout, upstream_ipk, out):
         raise ValueError("Original rule editor differs between pinned release IPK and source commit")
     with tempfile.TemporaryDirectory() as temp:
         temp = pathlib.Path(temp)
-        tree = temp / "SSClash-4.7.1-r4"
+        tree = temp / "SSClash-4.7.1-r5"
         tree.mkdir()
         raw = subprocess.check_output(["git","-C",str(checkout),"archive","--format=tar","HEAD"])
         import io
@@ -44,7 +44,7 @@ def export(checkout, upstream_ipk, out):
         original_make = make.read_text()
         anchor = "\t$(INSTALL_BIN) ./rootfs/opt/clash/bin/clash-rules $(1)/opt/clash/bin/"
         assert original_make.count(anchor) == 1 and original_make.count("PKG_RELEASE:=1") == 1
-        make.write_text(original_make.replace("PKG_RELEASE:=1","PKG_RELEASE:=4",1).replace(anchor,
+        make.write_text(original_make.replace("PKG_RELEASE:=1","PKG_RELEASE:=5",1).replace(anchor,
             anchor + "\n\n\t$(INSTALL_DIR) $(1)/usr/sbin\n\t$(INSTALL_BIN) ./rootfs/usr/sbin/ssclash-diagnostics $(1)/usr/sbin/\n\t$(INSTALL_BIN) ./rootfs/usr/sbin/ssclash-v6 $(1)/usr/sbin/",1))
         # Match package control script guard in the source Makefile.
         content=make.read_text()
@@ -52,9 +52,9 @@ def export(checkout, upstream_ipk, out):
         assert content.count(anchor)==1
         make.write_text(content.replace(anchor,anchor+'if [ "$${1:-}" = upgrade ] || [ "$${PKG_UPGRADE:-0}" = 1 ] || [ "$${PKG_UPGRADE:-}" = true ]; then exit 0; fi\n',1).replace('"$${1:-}"','"$${1:-}"'))
         (tree / "CUSTOM-CHANGES.md").write_text(
-            "SSClash Legacy Custom v0.3\n\n"
+            "SSClash Legacy Custom v0.4\n\n"
             "Based on upstream v4.7.1, commit " + UPSTREAM_COMMIT + ".\n"
-            "GPL-2.0-only; see LICENSE. Local v0.1 ruleset live activation, opt-in IPv6 Fake-IP TPROXY, WAN hotplug gating and postrm upgrade protection. "
+            "GPL-2.0-only; see LICENSE. Local v0.1 ruleset live activation, opt-in IPv6 Fake-IP and WAN global TPROXY, transactional YAML setup, WAN hotplug gating and postrm upgrade protection. "
             "Install through an OpenWrt 24.10-compatible build system.\n")
         out.parent.mkdir(parents=True,exist_ok=True)
         with tarfile.open(out,"w:gz",format=tarfile.GNU_FORMAT) as arc:

@@ -55,7 +55,7 @@ async function handleSave(filename) {
                 control = b.read_tar(rebuilt["control.tar.gz"])
                 self.assertIn(b"legacyRefreshLocalProviders", b.member(data,b.RULES))
                 self.assertEqual(b.member(data,"opt/clash/config.yaml"), b"secret: test\n")
-                self.assertIn(b"Version: 4.7.1-r4", b.member(control,"control"))
+                self.assertIn(b"Version: 4.7.1-r5", b.member(control,"control"))
                 self.assertEqual(b.member(control,"conffiles"),b"/opt/clash/config.yaml\n")
                 self.assertEqual(b.member(data,"opt/clash/bin/clash-rules"),b"#!/bin/sh\n")
                 self.assertEqual(next(m.mode for m,v in data if b.path_name(m.name)==b.DIAG),0o755)

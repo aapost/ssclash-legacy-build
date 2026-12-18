@@ -15,7 +15,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 UPSTREAM_VERSION = "4.7.1-r1"
-VERSION = "4.7.1-r4"
+VERSION = "4.7.1-r5"
 UPSTREAM_SHA256 = "b61c19cd752013208e50107359ad782560b46e554045985e7a2cc3e0182d11f5"
 UPSTREAM_URL = "https://github.com/zerolabnet/SSClash/releases/download/v4.7.1/luci-app-ssclash_4.7.1-r1_all.ipk"
 UPSTREAM_COMMIT = "4ee3075ad2b77b524e27b2444299635cddb30f9b"
@@ -229,7 +229,7 @@ def build(source, out_dir, verify=True, from_v01=False):
     (out_dir / "rulesets.js.diff").write_text(diff)
     (out_dir / "SHA256SUMS").write_text(f"{sha256(output.read_bytes())}  {output.name}\n")
     (out_dir / "build-info.json").write_text(json.dumps({
-        "project": "ssclash-legacy-build", "project_version": "v0.3",
+        "project": "ssclash-legacy-build", "project_version": "v0.4",
         "upstream_url": UPSTREAM_URL, "upstream_commit": UPSTREAM_COMMIT,
         "original_upstream_ipk_sha256": UPSTREAM_SHA256, "input_ipk_sha256": sha256(source.read_bytes()), "input_version": "4.7.1-r2" if from_v01 else UPSTREAM_VERSION, "input_hash_verified": verify,
         "version": VERSION, "architecture": "all", "package_sha256": sha256(output.read_bytes()),

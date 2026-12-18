@@ -1,215 +1,201 @@
-# SSClash Legacy v0.3 — TEST, opt-in IPv6 Fake-IP
-Пакет: luci-app-ssclash 4.7.1-r4, all. База: v4.7.1-r1 + проверенная
-v0.1, НЕ v0.2. Upstream commit 4ee3075ad2b77b524e27b2444299635cddb30f9b.
+# SSClash Legacy v0.4 — IPv4+IPv6 TEST
+luci-app-ssclash 4.7.1-r5 (all), original SSClash 4.7.1 + проверенная v0.1
++ изолированный IPv6 v0.3. Upstream commit 4ee3075ad2b77b524e27b2444299635cddb30f9b.
+Новая автоматическая настройка режима, **IPv6 не активируется при установке**.
 
-## Что изменено
-- Сохранён алгоритм обновления локальных File providers из v0.1.
-  Автоматический DNS flush из экспериментальной v0.2 не переносится.
-- IPv4 interception остаётся в inet clash (таблицы 100/101); в трёх
-  цепочках добавлены ранние IPv6 return для разделения семейств.
-- Опциональный IPv6 Fake-IP interception: собственная nft table ip6 ssclash_v6,
-  policy table 166, pref 1066, fwmark 0x66/0xffffffff. Для выбранного
-  LAN bridge только TCP/UDP к fd42:5353:636c::/64 через локальный
-  именованный Mihomo TPROXY listener ::1:7895.
-  В MIXED IPv4 TCP/UDP работают как раньше; IPv6 оба протокола через TPROXY.
-  Не изменяются IPv6 default route, RA, DHCPv6, WAN, остальной fw4.
-  Перед включением проверяется конфиг, WAN-устройство, конфликт
-  таблицы/марки/приоритета, nft -c. При ошибке откат созданных ресурсов
-  и отказ запуска SSClash. Для синтетического диапазона есть forward drop
-  на выбранном LAN, если TPROXY не захватил пакет.
-- Не запускаются повторные HTTP refresh при WAN6/LAN событиях, если
-  IPv4 default route не поменялся. Идентичный IPv4 reconnect может
-  отложить refresh до cron. Не удаляется чужой lock по таймауту;
-  нет автоматического restart из update. В остальном upstream update
-  и обработчики сохраняются. Не устранены все ограничения парсеров.
-- postrm не удаляет UI, runtime files, config backup в режиме upgrade.
-  При первом переходе со старого r2/r3 выполняется старый postrm,
-  поэтому есть отдельный install-v03.sh, сохраняющий config/settings,
-  локальные списки, UI и провайдеры в частном каталоге вне /tmp/clash.
-  Он не может восстановить уже удалённые ранее файлы.
+## Отличия от v0.3
+- ssclash-v6 enable br-lan fakeip: проверяет LAN/режим, консервативно
+  редактирует существующий block YAML (global ipv6, dns.ipv6,
+  dns.fake-ip-range6, именованный listener ::1:7895). Другие списки,
+  правила, DNS-серверы, secret, subscriptions не меняются.
+  Кандидат проверяется Mihomo -d /opt/clash -f <candidate> -t
+  до изменения оригинала. Сохраняются исходный YAML и SHA256
+  изменённого файла; только после проверки записывается opt-in marker.
+- mode fakeip|full: переключает scope IPv6 перехвата без изменения YAML.
+- restore: возвращает исходный YAML, если он не был дополнительно
+  отредактирован после enable. При несовпадении SHA256 отказывается
+  перезаписывать изменения пользователя, сохраняет backup.
+- fakeip: как v0.3, только IPv6 Fake-IP fd42:5353:636c::/64,
+  выбранный LAN bridge. full: дополнительно global IPv6 2000::/3
+  TCP/UDP, направляемые через WAN по FIB. Контрольный forward drop
+  не даёт подходящему глобальному трафику уйти напрямую через
+  выбранные WAN devices, если TPROXY не захватил поток.
+  Локальный IPv6, NDP/ICMPv6 не перехватываются.
+- IPv4 остаётся на существующих таблицах 100/101, IPv6 на table 166
+  и mark 0x66. Новый listener лишь loopback ::1:7895.
+- Сохранены upgrade guard postrm, защита от лишнего hotplug refresh,
+  быстрое обновление File providers из v0.1, диагностика без timeout.
 
-## Ограничения / безопасность
-Это первый тест настоящего IPv6 Fake-IP interception, НЕ полностью
-универсальная IPv6 поддержка. Только явно указанный LAN bridge,
-INTERFACE_MODE=explicit, PROXY_MODE=mixed или tproxy на nftables.
-IPv6 real-IP, IP-CIDR6 и трафик самого роутера не перехватываются.
-Нативный IPv6 может идти напрямую; не считать v0.3 защитой от утечек.
-IPv6-прокси/провайдер и доступность IPv6 назначения — независимые условия.
-Не включать авто-маршрутизацию TUN (auto-route/auto-redirect false).
-Не использовать такой диапазон Fake-IP, если он пересекается с LAN/ULA.
-В helper фиксированы диапазон, port, mark, table и pref; конфликт проверяется
-по таблицам/priority/точному mark, но сложные masked rules PBR ещё не покрыты.
-Включение только по явной команде; запуск без маркера не добавляет v6 table.
-Если служба остановлена, а клиенты сохранили синтетические адреса,
-очистить клиентский DNS (особенно после отката).
-Проверки на Linux mock/shell и перепаковке прошли. Реальной nft kernel
-проверки/запуска на роутере пока нет. Установка тестовая, с локальным LAN SSH.
-Не используйте удалённое подключение через тестируемый туннель.
+## Ограничения
+Проверено тестами упаковки и mock netlink/shell/API/config; реальная
+проверка ядра/совместимости Mihomo 1.19.35 на устройстве ещё предстоит.
+В full mode FIB сопоставляет destination и incoming interface с WAN
+default devices. Source-specific IPv6 route, PBR, другие марки и
+неподдержанный fib/tproxy могут препятствовать перехвату; тогда трафик
+может быть заблокирован, а не незаметно перенаправлен. nft -c проверяется
+на устройстве до добавления таблицы. Включать full лишь после fakeip.
+При изменении WAN6 device требуется restart SSClash. Для IPv6 вне
+2000::/3, других LAN, router-originated, протоколов кроме TCP/UDP полного
+перехвата нет; это не гарантия отсутствия утечек IPv6. Для real IPv6
+domain routing зависит от DNS/sniffer и правил; IP-only поток может
+не иметь имени домена. Не гарантируется доступность конкретного сайта
+или поддержка IPv6 на стороне прокси. НЕ меняется глобальная WAN IPv6
+конфигурация, RA/DHCPv6, DNS upstream или fw4 default. Требуется
+INTERFACE_MODE=explicit, PROXY_MODE=mixed|tproxy, nftables, tproxy-port:7894
+и routing-mark:2, enabled DNS fake-ip. TUN auto-route/auto-redirect
+должны быть false. Не используйте диапазон Fake-IP, пересекающийся с LAN.
+IPv6 TPROXY и fib kernel modules должны поддерживаться прошивкой.
+Строгий YAML edit поддерживает распространённые block mapping/list,
+не универсальный YAML. При сложных ключах / flow DNS/listeners / custom
+fake-ip-range6 / конфликте listener он отказывается, оригинал не меняется.
+Не добавляйте отдельные дубликаты yaml keys вручную.
+Для manual v0.3 opt-in marker можно использовать mode, но restore
+работает только при автоматическом backup v0.4.
+Не открывать controller на WAN, не тестировать через SSH, проходящий
+через тестируемый туннель. При остановке SSClash часть трафика может
+идти напрямую. Все резервные файлы YAML/провайдеров приватны.
 
 ## 1. GitHub Actions
 Распаковать в C:/ssclash-legacy-build поверх существующего проекта,
-включая .github, не заменяя .git.
+включая .github, сохранить .git. При наличии предыдущих тестов
+check_v03_ipk.py/install-v03.sh их можно удалить из репозитория
+(не выполнять с нового пакета); новый workflow использует v04.
 ```bash
 cd /c/ssclash-legacy-build
 git add .
-git commit -m "SSClash Legacy v0.3 opt-in IPv6 Fake-IP"
+git commit -m "SSClash Legacy v0.4 automated IPv6 setup"
 git push origin main
 ```
-Actions → SSClash Legacy v0.3 → Artifacts → SSClash-Legacy-v0.3-IPK.
-Сборка ~1–3 мин, ядро не пересобирается.
-Проверить sha256sum -c SHA256SUMS в распакованном архиве на ПК.
-CI использует точный SHA256 upstream original IPK.
-Локальный готовый IPK собран из проверенного r2 с фиксированным SHA256.
-Обе сборки используют те же патчи.
+Actions → SSClash Legacy v0.4 → Artifacts → SSClash-Legacy-v0.4-IPK.
+Сборка ~1–3 минуты, kernel не собирается. Проверить sha256sum -c SHA256SUMS.
+CI скачивает фиксированный upstream r1 IPK; локальный архив использует
+точный проверенный r2 IPK, одинаковые изменения. Не игнорировать ошибки.
 
-## 2. Сначала восстановить рабочую базу IPv4
-Если после v0.2/отката Zashboard/сайты не работают, сначала восстановить
-свои заведомо рабочие config.yaml, settings, lst, UI (если был backup)
-и убедиться, что v0.1 работает. Новый пакет не восстанавливает
-уже удалённые данные. API и Zashboard проверить:
-```sh
-curl -4 --noproxy '*' -sS --connect-timeout 3 --max-time 8 -o /dev/null -w 'API: %{http_code}\n' http://127.0.0.1:9090/version
-curl -4 --noproxy '*' -sS --connect-timeout 3 --max-time 8 -o /dev/null -w 'UI: %{http_code}\n' http://127.0.0.1:9090/ui/
-ls -ld /opt/clash/ui
-```
-200/401 API означает сервер отвечает. UI 404 может означать отсутствующие
-файлы. Если другой port/TLS, адаптировать тест. Не открывать API на WAN.
-
-## 3. Установка
-Сохранить старый r2 IPK и личную резервную копию (на ПК, приватно).
-Проверить свободную RAM и /tmp/overlay. В режиме tmpfs копирование
-cache/provider files временно удваивает занятую ими память.
+## 2. Установка
+Начать с WH3000 Pro и локального LAN/SSH, сохранить прежний IPK r4 или r2,
+backup рабочих конфигов/списков на ПК. Восстановить Zashboard если он
+недоступен: скрипт может сохранить имеющиеся UI файлы, не вернуть удалённые.
+Проверить место и RAM, при временном копировании /tmp/clash потребуется
+дополнительное место:
 ```sh
 df -h /tmp /overlay
 du -sh /opt/clash/ui /opt/clash/lst /tmp/clash 2>/dev/null
 free
 ```
-Загрузить IPK и install-v03.sh в /tmp. Использовать именно установщик,
-чтобы защитить данные от postrm предыдущего пакета:
+Загрузить IPK и install-v04.sh в /tmp, после проверки SHA256.
 ```sh
-sh /tmp/install-v03.sh /tmp/luci-app-ssclash_4.7.1-r4_all.ipk
+sh /tmp/install-v04.sh /tmp/luci-app-ssclash_4.7.1-r5_all.ipk
 ```
-Установщик останавливает сервис, копирует файлы, устанавливает IPK,
-возвращает копии, оставляет сервис остановленным. Запомнить путь
-PRIVATE backup; перенести на ПК до перезагрузки. Если ошибка — не
-запускать сервис и не удалять backup. В backup есть секреты и подписки.
-Файл DHCP сохранён только для аварийного ручного восстановления, UCI
-автоматически не переписывается.
-Сверить версию, убедиться в отсутствии opt-in и проверить YAML:
+Скрипт сохраняет существующие данные, устанавливает и оставляет службу
+остановленной. Запомнить PRIVATE backup и перенести на ПК; не публиковать.
+Если ошибка — не начинать настройку и не удалять backup.
 ```sh
 opkg status luci-app-ssclash
 /usr/sbin/ssclash-v6 status
 /opt/clash/bin/clash -d /opt/clash -t
 ```
-При успешном тесте:
+При configured:no это ожидаемо до enable. Если прежний opt-in уже был
+активен, он сохраняется (marker v03 совместим), не включать заново.
+Убедиться, что есть IPv4 и IPv6 default route на WAN, LAN bridge корректен.
+Не менять настройки WAN из SSH, если потеряете доступ.
+
+## 3. Автоматически настроить IPv6 (первый тест)
+При остановленном SSClash включить IPv6 на WAN штатными настройками
+роутера; убедиться, что WAN получил IPv6 default route, LAN клиент
+получил собственный пригодный для отправки IPv6 адрес.
+```sh
+ip -6 route show default
+ip -6 addr show dev br-lan
+/usr/sbin/ssclash-v6 enable br-lan fakeip
+```
+Если LAN bridge у вас другой, заменить br-lan. Команда НЕ запускает
+Mihomo; она готовит YAML, проверяет и сохраняет backup.
+Успех: "IPv6 config validated and prepared (fakeip)".
+Если сообщает отказ — прислать причину (без приватных данных).
+После успеха:
 ```sh
 /etc/init.d/clash start
 /etc/init.d/clash status
-```
-Ctrl+F5 LuCI; проверить исходный IPv4 Save, UI и доступ в интернет.
-IPv6 Mihomo пока false, WAN IPv4. Не переходить дальше, если baseline
-нестабилен. Затем включить WAN IPv6, оставив оба ipv6:false, проверить
-отсутствие регрессии. Если Zashboard недоступен — проверить API из LAN
-по IPv4 и loopback (не менять secret или открывать API в WAN).
-
-## 4. Активировать IPv6 Fake-IP
-Сохранить отдельную копию заведомо рабочего config.yaml:
-```sh
-umask 077
-cp -p /opt/clash/config.yaml /opt/clash/config.yaml.v03-ipv4-backup
-/usr/sbin/ssclash-v6 configure br-lan
-```
-br-lan — только после проверки, что это настоящий LAN bridge, не WAN.
-В существующем config.yaml изменить **только** указанные параметры,
-не заменять остальные секции или добавлять дубликаты top-level keys.
-Сохраняются существующие proxies, rules, providers, secret, DNS и т.д.
-```yaml
-ipv6: true
-tproxy-port: 7894
-routing-mark: 2
-
-dns:
-  enable: true
-  enhanced-mode: fake-ip
-  ipv6: true
-  fake-ip-range6: "fd42:5353:636c::1/64"
-  # Остальные настройки dns без изменений.
-
-listeners:
-  - name: ssclash-ipv6
-    type: tproxy
-    listen: "::1"
-    port: 7895
-    udp: true
-  # Если listeners уже есть, добавить элемент в существующий список.
-```
-В MIXED оставить tun.auto-route:false, tun.auto-redirect:false,
-device:clash-tun, текущий stack (system). Не включать из UI
-другой proxy mode во время теста. Проверить конфигурацию:
-```sh
-/opt/clash/bin/clash -d /opt/clash -t
-```
-Только если успех, полностью перезапустить SSClash, НЕ Reload:
-```sh
-/etc/init.d/clash restart
-/etc/init.d/clash status
 /usr/sbin/ssclash-v6 status
 ```
-Ожидаются table ip6 ssclash_v6, rule pref 1066 fwmark 0x66 lookup 166,
-local default dev lo table 166, IPv6 TCP и UDP socket 7895.
-При отсутствии любого из них остановить эксперимент и вернуть IPv4
-конфигурацию, не добавлять правила вручную. Никаких изменений fw4 WAN.
+Ожидаем:
+- configured: br-lan, mode: fakeip
+- global ipv6: true, dns ipv6: true
+- table ip6 ssclash_v6, rule pref 1066 fwmark 0x66 lookup 166,
+  local default dev lo table 166
+- tcp6/udp6 port 7895 sockets >=1.
+Если нет таблицы/слушателя, не переходить к full, проверить logread
+и вернуть исходный конфиг через restore.
 
-## 5. Тест с LAN клиента
-Проверить, что IPv6 работает на клиенте (не только на WAN роутера),
-есть IPv6-адрес для исходящих соединений; RA/PD зависит от провайдера.
-На Windows ipconfig /flushdns; полностью закрыть браузер.
-Добавить свежий домен в выбранный активный локальный доменный RULE-SET
-с соответствующим Fake-IP whitelist, Save (без restart). 
+## 4. Тесты IPv4+IPv6
+На роутере:
 ```sh
-nslookup -type=A ntc.party 127.0.0.1
-nslookup -type=AAAA ntc.party 127.0.0.1
+nslookup -type=A chatgpt.com 127.0.0.1
+nslookup -type=AAAA chatgpt.com 127.0.0.1
 /usr/sbin/ssclash-v6 status
 ```
-Используйте собственный новый тестовый домен из нужного правила.
-Для выбранного Fake-IP ожидаются IPv4 198.18.x.y и IPv6 fd42:5353:636c:...
-Если AAAA real-IP или пустой, это не тест IPv6 Fake-IP.
-С Windows LAN-клиента (не с роутера):
+Для домена из своего активного fake-ip-filter whitelist ожидается
+IPv4 198.18.x.y и IPv6 fd42:5353:636c:... . Если A/AAAA real IP или
+нет ответа, это не Fake-IP проверка соответствующего семейства.
+Не добавлять произвольные правила автоматически.
+На компьютере в LAN очистить DNS (Windows ipconfig /flushdns),
+закрыть браузер и запустить:
 ```cmd
-curl.exe -4 -I --connect-timeout 5 --max-time 15 https://ntc.party/
-curl.exe -6 -I --connect-timeout 5 --max-time 15 https://ntc.party/
+curl.exe -4 -I --noproxy "*" --connect-timeout 5 --max-time 15 https://chatgpt.com/
+curl.exe -6 -I --noproxy "*" --connect-timeout 5 --max-time 15 https://chatgpt.com/
 ```
-После каждого запроса проверить counters в ssclash-v6 status и
-совпадение RULE-SET в Zashboard. HTTP 200 сам по себе не доказывает
-проксирование. Для IPv6 ожидается рост TCP TPROXY counter при запросе
-к синтетическому AAAA. UDP проверять отдельным приложением/QUIC.
-Router-originated IPv6 fake-IP curl не является тестом этой версии:
-перехватывается только LAN. Для диагностики:
+С HTTP 403/301/200 возможен ответ удалённого сервиса; для проверки
+прокси важны Zashboard rule/chain и IPv6 counters до/после.
+Запрос с роутера не доказывает IPv6 TPROXY LAN. Если Zashboard
+не видит подключение или отсутствует IPv6 fake mapping — сообщить,
+не делать новые правки. Добавить свежий домен в используемый локальный
+список, Save, повторить A/AAAA, curl -4/-6 и Zashboard.
+Снять диагностику:
 ```sh
-/usr/sbin/ssclash-diagnostics ntc.party
+/usr/sbin/ssclash-diagnostics chatgpt.com
 logread -e ssclash-v6 | tail -n 40
-logread -e clash-hotplug | tail -n 30
 ```
-Не отправлять секреты/приватные URL. Затем проверить повторное добавление
-свежего домена и только после успеха попробовать WAN reconnect.
-До следующего этапа не отключать WAN IPv6 при включённом opt-in.
-Если нативный IPv6 уходит DIRECT, это ожидаемо вне fake-range, не
-использовать как доказательство работы прокси.
+Скрипт status выводит интерфейсы/марки/счётчики, не secret.
 
-## 6. Выключение эксперимента / откат
-Сначала вернуть исходную IPv4 конфигурацию (из сохранённой копии).
-В локальном SSH:
+## 5. Расширенный IPv6 режим
+Только если fakeip проверен. Не включать full для критичной сети без
+локального доступа и возможности отката. Этот режим делает дополнительный
+TPROXY global IPv6 TCP/UDP к WAN, причём трафик, не захваченный
+перехватом, может блокироваться forward guard при подходящих условиях.
 ```sh
 /etc/init.d/clash stop
-/usr/sbin/ssclash-v6 disable
-cp -p /opt/clash/config.yaml.v03-ipv4-backup /opt/clash/config.yaml
+/usr/sbin/ssclash-v6 mode full
+/etc/init.d/clash start
+/usr/sbin/ssclash-v6 status
+```
+Ожидаем дополнительные rules с ip6 daddr 2000::/3,
+fib daddr . iif oifname { "<твой WAN dev>" }, отдельные counters.
+Сравнить запросы к Fake-IP и к домену с реальным AAAA,
+проверить цепочку прокси в Zashboard. Full не заставляет rule DIRECT
+работать через прокси и не гарантирует, что имя извлечено из IP.
+Если site перестал работать/счётчик forward_guard растёт — вернуть:
+```sh
+/etc/init.d/clash stop
+/usr/sbin/ssclash-v6 mode fakeip
+/etc/init.d/clash start
+```
+
+## 6. Откат режима IPv6
+При остановленной службе:
+```sh
+/etc/init.d/clash stop
+/usr/sbin/ssclash-v6 restore
+/usr/sbin/ssclash-v6 status
 /opt/clash/bin/clash -d /opt/clash -t
 ```
-Проверить отсутствие table ip6 ssclash_v6 и rule 1066;
-только после успешного config test включить SSClash, очистить DNS клиента.
-WAN IPv6 выключить, если нужно вернуться к прежнему режиму.
-Если требуется полный откат пакета, остановить службу, убедиться что
-отключён v6 helper, затем opkg --force-downgrade install <старый проверенный r2 IPK>.
-Не использовать --force-depends, не очищать глобальные nft tables/routes.
-Не удалять /opt/clash целиком. В случае сбоя восстановить выбранные файлы
-из частного backup, не стирая рабочие данные. Сравнить хэш YAML и settings.
+Restore вернёт исходный YAML и удалит marker, только если SHA совпадает.
+Если файл был изменён после enable, он откажется — оригинал остаётся в
+/opt/clash/.legacy-v04-original.yaml. Не удалять backup и не перезаписывать
+конфигурацию, пока не сравните (там секреты). Для manual v03 marker
+restore невозможен: восстановить свой прежний YAML и ssclash-v6 disable.
+Если config test успешен, стартовать службу, очистить DNS-кэш LAN клиента.
+При необходимости отключить WAN IPv6 штатным способом.
+Для полного отката IPK сначала restore/disable и убедиться, что
+table ip6 ssclash_v6 отсутствует, остановить службу и установить прежний
+верифицированный IPK через opkg --force-downgrade install <старый IPK>.
+Не применять --force-depends, не очищать глобальные таблицы nft.

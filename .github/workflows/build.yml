@@ -1,4 +1,4 @@
-name: SSClash Legacy v0.3
+name: SSClash Legacy v0.4
 on:
   workflow_dispatch:
   push:
@@ -11,7 +11,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ssclash-v03-${{ github.ref }}
+  group: ssclash-v04-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   build:
@@ -25,7 +25,7 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_*.py' -v
           sh -n scripts/ssclash-diagnostics
           sh -n scripts/ssclash-v6
-          sh -n scripts/install-v03.sh
+          sh -n scripts/install-v04.sh
       - name: Fetch pinned original IPK
         run: |
           mkdir -p upstream
@@ -37,22 +37,23 @@ jobs:
         run: |
           set -o pipefail
           python3 scripts/build.py upstream/ssclash.ipk --out dist
-          python3 tests/check_v03_ipk.py dist/luci-app-ssclash_4.7.1-r4_all.ipk | tee dist/test-v03.txt
+          python3 tests/check_v04_ipk.py dist/luci-app-ssclash_4.7.1-r5_all.ipk | tee dist/test-v04.txt
           cp scripts/ssclash-diagnostics dist/ssclash-diagnostics
-          cp scripts/install-v03.sh dist/install-v03.sh
+          cp scripts/install-v04.sh dist/install-v04.sh
           cp README.md dist/README.md
           cd dist
+          sha256sum install-v04.sh ssclash-diagnostics >> SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Export corresponding GPL source
         run: |
           git init upstream-source
           git -C upstream-source fetch --depth=1 https://github.com/zerolabnet/SSClash.git 4ee3075ad2b77b524e27b2444299635cddb30f9b
           git -C upstream-source checkout --detach FETCH_HEAD
-          python3 scripts/export_source.py upstream-source upstream/ssclash.ipk dist/SSClash-4.7.1-r4-source.tar.gz
-          (cd dist && sha256sum SSClash-4.7.1-r4-source.tar.gz >> SHA256SUMS)
+          python3 scripts/export_source.py upstream-source upstream/ssclash.ipk dist/SSClash-4.7.1-r5-source.tar.gz
+          (cd dist && sha256sum SSClash-4.7.1-r5-source.tar.gz >> SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: SSClash-Legacy-v0.3-IPK
+          name: SSClash-Legacy-v0.4-IPK
           path: dist/
           if-no-files-found: error
           retention-days: 30

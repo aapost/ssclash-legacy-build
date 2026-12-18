@@ -1,9 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Opt-in IPv6 Fake-IP TPROXY, separate from SSClash IPv4.
-# Only selected LAN traffic to the explicitly configured ULA prefix.
+# Opt-in IPv6 TPROXY, separate from SSClash IPv4.
+# fakeip: synthetic prefix; full: additionally WAN-bound global TCP/UDP.
 set -u
 CONFIG=/opt/clash/config.yaml
+BACKUP=/opt/clash/.legacy-v04-original.yaml
+DIGEST=/opt/clash/.legacy-v04-enabled.sha256
+MIHOMO=/opt/clash/bin/clash
 SETTINGS=/opt/clash/settings
 ENABLE=/opt/clash/.legacy-v03-ipv6
 STATE=/tmp/clash/legacy-v03-v6-owned
@@ -35,7 +38,14 @@ dnsval() {
 }
 read_lan() {
     [ -r "$ENABLE" ] || return 1
-    LAN=$(cat "$ENABLE")
+    LAN=$(sed -n '1p' "$ENABLE")
+    MODE=$(sed -n '2p' "$ENABLE")
+    MODE=${MODE:-fakeip}
+    case "$MODE" in fakeip|full) ;; *) return 1;; esac
+    validate_lan "$LAN"
+}
+validate_lan() {
+    LAN="$1"
     case "$LAN" in ''|*[!a-zA-Z0-9_.-]*) return 1;; esac
     [ "${#LAN}" -le 15 ] || return 1
     [ "$LAN" != lo ] && [ "$LAN" != clash-tun ] || return 1
@@ -108,20 +118,47 @@ start_v6() {
         fail "IPv6 table/mark/priority already in use"; return 1
     fi
 
-    batch=$(mktemp /tmp/clash/legacy-v03-nft.XXXXXX) || return 1
-    cat > "$batch" <<NFT
+    batch=$(mktemp /tmp/clash/legacy-v04-nft.XXXXXX) || return 1
+    WAN_SET=""
+    if [ "$MODE" = full ]; then
+        local dev
+        WAN_DEVS=$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}' | sort -u)
+        [ -n "$WAN_DEVS" ] || { rm -f "$batch"; fail "full mode requires IPv6 default route"; return 1; }
+        for dev in $WAN_DEVS; do
+            case "$dev" in ''|*[!a-zA-Z0-9_.-]*) rm -f "$batch"; fail "invalid WAN device"; return 1;; esac
+            [ "$dev" != "$LAN" ] && [ "$dev" != lo ] && [ "$dev" != clash-tun ] &&
+            [ "${#dev}" -le 15 ] || { rm -f "$batch"; fail "invalid WAN route device"; return 1; }
+            WAN_SET=$(printf '%s%s"%s"' "$WAN_SET" "${WAN_SET:+, }" "$dev")
+        done
+    fi
+    {
+        cat <<NFT
 table ip6 $NFT_TABLE {
     chain prerouting {
         type filter hook prerouting priority -149; policy accept;
         iifname "$LAN" ip6 daddr $RANGE meta mark 0 meta l4proto tcp tproxy to [::1]:7895 meta mark set $MARK counter accept
         iifname "$LAN" ip6 daddr $RANGE meta mark 0 meta l4proto udp tproxy to [::1]:7895 meta mark set $MARK counter accept
+NFT
+        if [ "$MODE" = full ]; then
+            cat <<NFT
+        iifname "$LAN" fib daddr type local return
+        iifname "$LAN" ip6 daddr 2000::/3 fib daddr . iif oifname { $WAN_SET } meta mark 0 meta l4proto tcp tproxy to [::1]:7895 meta mark set $MARK counter accept
+        iifname "$LAN" ip6 daddr 2000::/3 fib daddr . iif oifname { $WAN_SET } meta mark 0 meta l4proto udp tproxy to [::1]:7895 meta mark set $MARK counter accept
+NFT
+        fi
+        cat <<NFT
     }
     chain forward_guard {
         type filter hook forward priority -1; policy accept;
         iifname "$LAN" ip6 daddr $RANGE counter drop
-    }
-}
 NFT
+        if [ "$MODE" = full ]; then
+            # If WAN routing is source-specific and the FIB match did not
+            # capture a global flow, do not silently forward it directly.
+            printf '        iifname "%s" oifname { %s } ip6 daddr 2000::/3 meta l4proto { tcp, udp } counter drop\n' "$LAN" "$WAN_SET"
+        fi
+        printf '    }\n}\n'
+    } > "$batch"
     # Validate the entire transaction before installing routes.
     if ! nft -c -f "$batch"; then
         rm -f "$batch"; fail "kernel/nft IPv6 TPROXY validation failed"; return 1
@@ -134,10 +171,18 @@ NFT
         fail "IPv6 setup failed; attempted rollback"; return 1
     fi
     rm -f "$batch"
-    say "IPv6 Fake-IP active for $LAN; TCP+UDP TPROXY; real IPv6 not intercepted"
+    say "IPv6 mode $MODE active for $LAN; TCP+UDP TPROXY"
 }
 status_v6() {
-    if [ -f "$ENABLE" ]; then printf 'configured: '; cat "$ENABLE"; else echo "configured: no"; fi
+    if [ -f "$ENABLE" ]; then
+        printf 'configured: %s\n' "$(sed -n '1p' "$ENABLE")"
+        active_mode=$(sed -n '2p' "$ENABLE")
+        printf 'mode: %s\n' "${active_mode:-fakeip}"
+    else echo "configured: no"; fi
+    [ ! -f "$BACKUP" ] || echo "original config backup: present"
+    [ ! -r "$CONFIG" ] || printf 'global ipv6: %s\ndns ipv6: %s\n' "$(topval ipv6)" "$(dnsval ipv6)"
+    echo "IPv6 default devices:"
+    ip -6 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}' | sort -u
     [ ! -f "$STATE" ] || echo "owned state: yes"
     nft list table ip6 "$NFT_TABLE" 2>/dev/null || echo "nft table: absent"
     ip -6 rule show | grep -E "^$PREF:" || :
@@ -145,12 +190,186 @@ status_v6() {
     # TCP/UDP IPv6 socket counters (7895 decimal = 1ED7 hex).
     for proto in tcp6 udp6; do
         if [ -r "/proc/net/$proto" ]; then
-            awk -v p="$proto" 'NR>1 && $2 ~ /:1ED7$/ {n++} END{print p " port 7895 sockets: " n+0}' "/proc/net/$proto"
+            awk -v p="$proto" 'NR>1 && $2 ~ /:1ED7$/ && ((p=="tcp6" && $4=="0A") || p=="udp6") {n++} END{print p " port 7895 sockets: " n+0}' "/proc/net/$proto"
         fi
     done
 }
+core_stopped() {
+    command -v pgrep >/dev/null 2>&1 || { fail "cannot verify process state (pgrep missing)"; return 1; }
+    if pgrep -f '^/opt/clash/bin/clash([[:space:]]|$)' >/dev/null 2>&1; then
+        fail "stop SSClash before changing IPv6 configuration"
+        return 1
+    fi
+}
+valid_mode() {
+    case "$1" in fakeip|full) ;; *) fail "use fakeip or full"; return 1;; esac
+    if [ "$1" = full ]; then
+        ip -6 route show default 2>/dev/null | grep -q '^default' ||
+            { fail "full requires an IPv6 default route"; return 1; }
+    fi
+}
+# Preserve all unrelated YAML text. Only common block YAML is edited.
+# Refuse ambiguous/duplicate keys instead of guessing at arbitrary YAML.
+prepare_yaml() {
+    awk '
+    function die(msg) { print "YAML setup refused: " msg > "/dev/stderr"; exit 1 }
+    function trim(v) { gsub(/^[[:space:]]+|[[:space:]]+$/,"",v);return v }
+    function scalar(v) { sub(/[[:space:]]+#.*/,"",v);v=trim(v);gsub(/^[\042\047]|[\042\047]$/,"",v);return v }
+    function value(line) { sub(/^[^:]*:[[:space:]]*/,"",line);return scalar(line) }
+    function indent(line,copy) {copy=line;sub(/^ */,"",copy);return length(line)-length(copy)}
+    function spaces(n, out,i) {out="";for(i=0;i<n;i++)out=out " ";return out}
+    function section_end(start,i) {for(i=start+1;i<=n;i++)if(root[i])return i;return n+1}
+    function listener(ind,p) {
+        p=spaces(ind)
+        print p "- name: ssclash-ipv6"
+        print p "  type: tproxy"
+        print p "  listen: \"::1\""
+        print p "  port: 7895"
+        print p "  udp: true"
+    }
+    { sub(/\r$/,""); line[++n]=$0 }
+    END {
+        for(i=1;i<=n;i++) {
+            v=line[i]
+            if(v ~ /^ *\t/ || v ~ /^%/ || v ~ /^\.\.\.[[:space:]]*(#.*)?$/) die("tabs, directives or document end not supported")
+            if(v ~ /^---([[:space:]]|$)/ && i!=1) die("multiple YAML documents")
+            if(v ~ /^[\042\047](ipv6|dns|listeners)[\042\047][[:space:]]*:/) die("quoted top-level target key")
+            if(v ~ /^[A-Za-z0-9_-]+[[:space:]]*:/) {
+                root[i]=1; k=v;sub(/:.*/,"",k);k=trim(k)
+                if(k=="ipv6") {top=i;topn++}
+                if(k=="dns") {dns=i;dnsn++}
+                if(k=="listeners") {lst=i;lstn++}
+            }
+        }
+        if(topn>1 || dnsn!=1 || lstn>1) die("duplicate keys or missing dns block")
+        if(top && value(line[top])!="true" && value(line[top])!="false") die("global ipv6 must be true/false")
+        if(line[dns] !~ /^dns[[:space:]]*:[[:space:]]*(#.*)?$/) die("dns must be a block")
+        dend=section_end(dns); di=100000
+        for(i=dns+1;i<dend;i++) if(line[i] ~ /^ +[^ #]/ && line[i] !~ /^ +- /) {
+            if(indent(line[i])<di)di=indent(line[i])
+        }
+        if(di==100000 || di<1) die("empty dns block")
+        for(i=dns+1;i<dend;i++) {
+            if(indent(line[i])!=di)continue
+            v=trim(line[i])
+            if(v ~ /^[\042\047](ipv6|fake-ip-range6)[\042\047][[:space:]]*:/)die("quoted DNS target key")
+            if(v ~ /^ipv6[[:space:]]*:/) {dip=i;dipn++; if(value(v)!="true" && value(v)!="false")die("dns.ipv6 must be true/false")}
+            if(v ~ /^fake-ip-range6[[:space:]]*:/) {range=i;rangen++; if(value(v)!="fd42:5353:636c::1/64")die("custom IPv6 Fake-IP range; change manually")}
+        }
+        if(dipn>1 || rangen>1)die("duplicate DNS target keys")
+        if(lst) {
+            lend=section_end(lst);li=2
+            lv=value(line[lst])
+            if(lv=="[]") {emptylist=1}
+            else if(line[lst] !~ /^listeners[[:space:]]*:[[:space:]]*(#.*)?$/)die("listeners must be a block list")
+            seenitem=0
+            for(i=lst+1;i<lend;i++) {
+                v=trim(line[i]); if(v=="" || v ~ /^#/)continue
+                if(emptylist)die("nonempty content after listeners: []")
+                if(v ~ /^-[[:space:]]+/) {
+                    if(!seenitem){li=indent(line[i]);seenitem=1}
+                    if(indent(line[i])==li && v !~ /^-[[:space:]]+name[[:space:]]*:/)die("listener entries must start with name:")
+                } else if(!seenitem)die("listeners must contain list entries")
+                x=v;sub(/^-[[:space:]]+/,"",x)
+                if(x ~ /^name[[:space:]]*:/ && value(x)=="ssclash-ipv6")existing++
+                if(x ~ /^port[[:space:]]*:/ && value(x)=="7895")portcount++
+            }
+            if(existing>1 || (existing==0 && portcount>0) || portcount>1)die("duplicate IPv6 listener or port 7895 in use")
+        }
+        for(i=1;i<=n;i++) {
+            if(lst && i==lend && !existing)listener(li)
+            if(i==dns) {
+                if(!top)print "ipv6: true"
+                print line[i]
+                if(!dip)print spaces(di) "ipv6: true"
+                if(!range)print spaces(di) "fake-ip-range6: \"fd42:5353:636c::1/64\""
+                continue
+            }
+            if(i==top) {print "ipv6: true";continue}
+            if(i==dip) {print spaces(di) "ipv6: true";continue}
+            if(i==lst && emptylist) {print "listeners:";continue}
+            print line[i]
+        }
+        if(!lst){print "";print "listeners:";listener(2)}
+        else if(lend==n+1 && !existing)listener(li)
+    }' "$CONFIG"
+}
+set_mode() {
+    [ "$#" -eq 1 ] && [ -f "$ENABLE" ] || { fail "no configured IPv6 mode"; return 1; }
+    core_stopped && valid_mode "$1" && read_lan || return 1
+    newmode="$1"
+    lock || return 1
+    # Keep the original marker name so v0.3 state is readable.
+    tmpmode=$(mktemp "${ENABLE}.XXXXXX") || return 1
+    printf '%s\n%s\n' "$LAN" "$newmode" > "$tmpmode" && mv -f "$tmpmode" "$ENABLE" || { rm -f "$tmpmode"; return 1; }
+    say "Mode $newmode configured; start SSClash"
+}
+enable_v6() {
+    [ "$#" -ge 1 ] && [ "$#" -le 2 ] || { fail "usage: ssclash-v6 enable br-lan [fakeip|full]"; return 2; }
+    newmode="${2:-fakeip}"
+    core_stopped && valid_mode "$newmode" && validate_lan "$1" || { fail "invalid mode/LAN or service still running"; return 1; }
+    [ -f "$CONFIG" ] && [ ! -L "$CONFIG" ] && [ -x "$MIHOMO" ] || { fail "regular config and Mihomo required"; return 1; }
+    [ ! -e "$ENABLE" ] && [ ! -e "$BACKUP" ] && [ ! -e "$DIGEST" ] ||
+        { fail "existing IPv6 configuration/backup; use mode or restore first"; return 1; }
+    command -v sha256sum >/dev/null || return 1
+    lock || return 1
+    [ ! -e "$ENABLE" ] && [ ! -e "$BACKUP" ] && [ ! -e "$DIGEST" ] || return 1
+    core_stopped || return 1
+    umask 077
+    candidate="";tmpmode="";tmphash=""
+    trap 'rm -f "$candidate" "$tmpmode" "$tmphash" 2>/dev/null || :; rmdir "$LOCK" 2>/dev/null || :' 0
+    candidate=$(mktemp "${CONFIG}.v04.XXXXXX") || return 1
+    tmpmode=$(mktemp "${ENABLE}.XXXXXX") || return 1
+    tmphash=$(mktemp "${DIGEST}.XXXXXX") || return 1
+    prepare_yaml > "$candidate" || return 1
+    oldconfig="$CONFIG"
+    CONFIG="$candidate"
+    if ! check_config; then CONFIG="$oldconfig"; return 1; fi
+    CONFIG="$oldconfig"
+    "$MIHOMO" -d /opt/clash -f "$candidate" -t || { fail "Mihomo rejected candidate; original unchanged"; return 1; }
+    printf '%s\n%s\n' "$LAN" "$newmode" > "$tmpmode" || return 1
+    sha256sum "$candidate" | awk '{print $1}' > "$tmphash" || return 1
+    [ "$(wc -c < "$tmphash")" -eq 65 ] || return 1
+    # Keep original file privately; publish config and marker via same-filesystem rename.
+    cp "$CONFIG" "$BACKUP" && chmod 600 "$BACKUP" || return 1
+    if ! mv -f "$tmphash" "$DIGEST" || ! mv -f "$candidate" "$CONFIG" || ! mv -f "$tmpmode" "$ENABLE"; then
+        cp "$BACKUP" "$CONFIG" || :
+        rm -f "$ENABLE" "$DIGEST"
+        fail "commit failed; original backup retained; do not start until checked"
+        return 1
+    fi
+    say "IPv6 config validated and prepared ($newmode). Original: $BACKUP"
+    say "Run /etc/init.d/clash start, then ssclash-v6 status"
+}
+restore_v6() {
+    core_stopped || return 1
+    [ -f "$BACKUP" ] && [ -f "$DIGEST" ] || { fail "no automatic setup backup; restore YAML manually"; return 1; }
+    [ "$(sha256sum "$CONFIG" | awk '{print $1}')" = "$(cat "$DIGEST")" ] ||
+        { fail "configuration changed after enable; automatic restore would overwrite edits; original backup retained"; return 1; }
+    lock || return 1
+    core_stopped || return 1
+    [ "$(sha256sum "$CONFIG" | awk '{print $1}')" = "$(cat "$DIGEST")" ] || return 1
+    umask 077
+    candidate=$(mktemp "${CONFIG}.restore.XXXXXX") || return 1
+    trap 'rm -f "$candidate" 2>/dev/null || :; rmdir "$LOCK" 2>/dev/null || :' 0
+    cp "$BACKUP" "$candidate" || return 1
+    "$MIHOMO" -d /opt/clash -f "$candidate" -t || { fail "original config did not pass validation"; return 1; }
+    owned_cleanup || return 1
+    # Preserve the original YAML even after restoration; unique archived copy.
+    archive=$(mktemp "${BACKUP}.restored.XXXXXX") || return 1
+    cp "$BACKUP" "$archive" || return 1
+    mv -f "$candidate" "$CONFIG" || return 1
+    rm -f "$ENABLE" "$DIGEST" "$BACKUP"
+    say "Original config restored. Archive: $archive"
+    say "Run /etc/init.d/clash start after checking WAN"
+}
+
 case "${1:-}" in
+    enable) shift; enable_v6 "$@" ;;
+    mode) shift; set_mode "$@" ;;
+    restore) restore_v6 ;;
     configure)
+        [ ! -f "$BACKUP" ] || { fail "use mode for an automatically configured profile"; exit 1; }
         [ "$#" -eq 2 ] || { fail "usage: ssclash-v6 configure br-lan"; exit 2; }
         case "$2" in ''|*[!a-zA-Z0-9_.-]*) exit 2;; esac
         [ "${#2}" -le 15 ] && [ -d "/sys/class/net/$2/bridge" ] || { fail "not a LAN bridge"; exit 1; }
@@ -161,7 +380,10 @@ case "${1:-}" in
         ;;
     start) start_v6 ;;
     stop) lock && owned_cleanup ;;
-    disable) lock && owned_cleanup && rm -f "$ENABLE" ;;
+    disable)
+        [ ! -f "$BACKUP" ] || { fail "use restore for automatic config"; exit 1; }
+        lock && owned_cleanup && rm -f "$ENABLE"
+        ;;
     status) status_v6 ;;
-    *) echo "Usage: ssclash-v6 {configure <LAN-bridge>|start|stop|disable|status}"; exit 2 ;;
+    *) echo "Usage: ssclash-v6 {enable <LAN-bridge> [fakeip|full]|mode fakeip|full|restore|configure <LAN-bridge>|start|stop|disable|status}"; exit 2 ;;
 esac
