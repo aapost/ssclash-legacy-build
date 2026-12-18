@@ -1,0 +1,84 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Read-only diagnosis; does not print subscription URLs, authentication or config contents.
+set -u
+domain="${1:-example.com}"
+case "$domain" in
+    ''|-*|*[!a-zA-Z0-9.-]*) echo "Usage: ssclash-diagnostics [public-test-domain]" >&2; exit 2 ;;
+esac
+[ "${#domain}" -le 253 ] || exit 2
+section() { printf '\n===== %s =====\n' "$1"; }
+section "SYSTEM"
+date
+uname -r
+if command -v opkg >/dev/null 2>&1; then
+    opkg list-installed | grep -E '^(luci-app-ssclash|firewall4|dnsmasq(-full)?|kmod-nft-tproxy|kmod-tun|curl) ' || :
+fi
+if [ -x /opt/clash/bin/clash ]; then /opt/clash/bin/clash -v 2>/dev/null | head -n 2; fi
+printf 'Mihomo running: '
+if /etc/init.d/clash status >/dev/null 2>&1; then echo yes; else echo no; fi
+section "CONFIG FLAGS (no secrets)"
+if [ -r /opt/clash/settings ]; then
+    awk -F= '$1 ~ /^(MODE|PROXY_MODE|TUN_STACK|AUTO_DETECT_WAN|AUTO_DETECT_LAN|BLOCK_QUIC|USE_TMPFS_RULES)$/ && $2 ~ /^[[:alnum:]_-]+$/ {print $1 "=" $2}' /opt/clash/settings
+fi
+if [ -r /opt/clash/config.yaml ]; then
+    awk '
+    /^[^[:space:]#][^:]*:/ {in_dns=($0 ~ /^dns:/)}
+    /^ipv6:[[:space:]]*(true|false)([[:space:]#]|$)/ {print "global " $1 " " $2}
+    in_dns && /^[[:space:]]+ipv6:[[:space:]]*(true|false)([[:space:]#]|$)/ {print "dns " $1 " " $2}
+    in_dns && /^[[:space:]]+(enhanced-mode|fake-ip-filter-mode):[[:space:]]*[a-z-]+([[:space:]#]|$)/ {print $1 " " $2}
+    /^external-controller:/ {print "external-controller configured (value hidden)"}
+    /^external-controller-tls:/ {print "external-controller-tls configured (value hidden)"}
+    ' /opt/clash/config.yaml
+fi
+section "DNSMASQ"
+for option in noresolv cachesize filter_aaaa; do
+    value="$(uci -q get "dhcp.@dnsmasq[0].$option" 2>/dev/null || :)"
+    case "$value" in ''|*[!0-9]*) value='unset/non-numeric';; esac
+    printf '%s: %s\n' "$option" "$value"
+done
+if uci -q get 'dhcp.@dnsmasq[0].server' 2>/dev/null | grep -Fq '127.0.0.1#7874'; then echo 'Mihomo DNS forwarding: present'; else echo 'Mihomo DNS forwarding: not found'; fi
+section "ROUTING (addresses hidden)"
+for family in 4 6; do
+    echo "IPv$family default route device(s):"
+    ip "-$family" route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}' | sort -u
+    echo "IPv$family default route count: $(ip "-$family" route show default 2>/dev/null | wc -l)"
+    for table in 100 101; do
+        echo "IPv$family policy table $table entries: $(ip "-$family" route show table "$table" 2>/dev/null | wc -l)"
+    done
+    echo "IPv$family fwmark rules: $(ip "-$family" rule show 2>/dev/null | grep -c 'fwmark' || :)"
+done
+section "NFTABLES (counts only)"
+if command -v nft >/dev/null 2>&1 && nft list table inet clash >/dev/null 2>&1; then
+    nft list table inet clash 2>/dev/null | awk '
+    /type ipv4_addr/ {a4++} /type ipv6_addr/ {a6++}
+    /tproxy ip to/ {t4++} /tproxy ip6 to/ {t6++}
+    END {printf "IPv4 sets: %d\nIPv6 sets: %d\nIPv4 TPROXY rules: %d\nIPv6 TPROXY rules: %d\n",a4,a6,t4,t6}'
+else
+    echo "inet clash table not found / not accessible"
+fi
+section "DNS A / AAAA ($domain)"
+if command -v timeout >/dev/null 2>&1 && command -v nslookup >/dev/null 2>&1; then
+    for qtype in A AAAA; do
+        t0="$(date +%s)"
+        # Only counts and status; no address or resolver details.
+        out="$(timeout 8 nslookup "-type=$qtype" "$domain" 2>&1)"; rc=$?
+        elapsed="$(($(date +%s)-t0))"
+        count="$(printf '%s\n' "$out" | awk '/^Name:/ {answer=1} answer && /^Address/ {n++} END {print n+0}')"
+        printf '%s: exit=%s elapsed=%ss answer-lines=%s\n' "$qtype" "$rc" "$elapsed" "$count"
+    done
+else
+    echo "DNS probe skipped: timeout/nslookup not available"
+fi
+section "CONNECTIVITY ($domain; router-originated)"
+if command -v curl >/dev/null 2>&1; then
+    for family in 4 6; do
+        printf 'IPv%s: ' "$family"
+        curl "-$family" --noproxy '*' -s -o /dev/null --connect-timeout 4 --max-time 8 \
+            -w 'http=%{http_code} dns=%{time_namelookup}s connect=%{time_connect}s total=%{time_total}s' \
+            "https://$domain/"
+        rc=$?
+        printf ' exit=%s\n' "$rc"
+    done
+fi
+section "END"

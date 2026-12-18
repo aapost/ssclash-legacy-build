@@ -1,0 +1,53 @@
+name: SSClash Legacy v0.1
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'scripts/**'
+      - 'patches/**'
+      - 'tests/**'
+permissions:
+  contents: read
+concurrency:
+  group: ssclash-v01-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check local tests
+        run: |
+          node --test tests/local-provider-refresh.test.cjs
+          python3 -m unittest discover -s tests -p 'test_*.py' -v
+          sh -n scripts/ssclash-diagnostics
+      - name: Fetch pinned original IPK
+        run: |
+          mkdir -p upstream
+          curl -fL --retry 3 --connect-timeout 15 --max-time 180 \
+            'https://github.com/zerolabnet/SSClash/releases/download/v4.7.1/luci-app-ssclash_4.7.1-r1_all.ipk' \
+            -o upstream/ssclash.ipk
+          printf '%s  %s\n' 'b61c19cd752013208e50107359ad782560b46e554045985e7a2cc3e0182d11f5' upstream/ssclash.ipk | sha256sum -c -
+      - name: Build and validate IPK
+        run: |
+          python3 scripts/build.py upstream/ssclash.ipk --out dist
+          cp scripts/ssclash-diagnostics dist/ssclash-diagnostics
+          cp README.md dist/README.md
+          cd dist
+          sha256sum -c SHA256SUMS
+      - name: Export corresponding GPL source
+        run: |
+          git init upstream-source
+          git -C upstream-source fetch --depth=1 https://github.com/zerolabnet/SSClash.git 4ee3075ad2b77b524e27b2444299635cddb30f9b
+          git -C upstream-source checkout --detach FETCH_HEAD
+          python3 scripts/export_source.py upstream-source upstream/ssclash.ipk dist/SSClash-4.7.1-r2-source.tar.gz
+          (cd dist && sha256sum SSClash-4.7.1-r2-source.tar.gz >> SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SSClash-Legacy-v0.1-IPK
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
